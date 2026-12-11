@@ -27,7 +27,7 @@ export const AI_PROVIDER_DEFAULT_MODEL: Record<AiProvider, string> = {
 export const GROQ_PRESET = {
   provider: 'openai_compatible',
   baseUrl: 'https://api.groq.com/openai/v1',
-  suggestedModel: 'llama-3.3-70b-versatile',
+  suggestedModel: 'openai/gpt-oss-120b',
 } as const
 
 /**
