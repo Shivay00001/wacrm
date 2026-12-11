@@ -12,7 +12,7 @@ Groq exposes an OpenAI-compatible API, so no separate provider is needed:
 2. Base URL: `https://api.groq.com/openai/v1`
 3. API key: your own Groq key (from the Groq console — never commit it)
 4. Model: any chat model enabled on your Groq account, e.g.
-   `llama-3.3-70b-versatile` as a starting point — verify current model IDs
+   `openai/gpt-oss-120b` as a starting point — verify current model IDs
    in the Groq console and edit freely.
 
 These values are also exported as `GROQ_PRESET` in `src/lib/ai/defaults.ts`.
