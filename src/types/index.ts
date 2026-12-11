@@ -119,6 +119,12 @@ export interface Contact {
   email?: string;
   company?: string;
   avatar_url?: string;
+  /** Broadcast opt-out (migration 061): set by an inbound STOP /
+   *  UNSUBSCRIBE / "band karo", cleared by START / UNSTOP.
+   *  Opted-out contacts are excluded from every broadcast audience.
+   *  Optional so pre-migration row shapes still type-check. */
+  opted_out?: boolean;
+  opted_out_at?: string | null;
   created_at: string;
   updated_at: string;
   /** Hydrated by queries that embed `contact_tags(tags(*))` (e.g. the

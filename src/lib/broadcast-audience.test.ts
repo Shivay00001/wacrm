@@ -115,6 +115,7 @@ function contacts(n: number): Row[] {
   return Array.from({ length: n }, (_, i) => ({
     id: uuid('c', i),
     phone: `+1555${String(i).padStart(7, '0')}`,
+    opted_out: false,
   }));
 }
 
@@ -378,5 +379,55 @@ describe('countAudience', () => {
       }),
     ).toBeNull();
     expect(await countAudience(db, { type: 'csv' })).toBeNull();
+  });
+});
+
+describe('broadcast opt-out exclusion (STOP)', () => {
+  function withOptedOut(n: number, optedOutCount: number): Row[] {
+    return contacts(n).map((c, i) =>
+      i < optedOutCount ? { ...c, opted_out: true } : c,
+    );
+  }
+
+  it('resolveAudienceContacts drops opted-out contacts from "all"', async () => {
+    const { db } = cappedPostgrest({ contacts: withOptedOut(10, 3) });
+    const result = await resolveAudienceContacts(db, { type: 'all' }, noCsv);
+    expect(result).toHaveLength(7);
+    expect(result.some((c) => c.opted_out)).toBe(false);
+  });
+
+  it('resolveAudienceContacts drops opted-out contacts from a tag audience', async () => {
+    const all = withOptedOut(10, 4);
+    const { db } = cappedPostgrest({
+      contacts: all,
+      contact_tags: tagRows(all, 'tag-1', 't'),
+    });
+    const result = await resolveAudienceContacts(
+      db,
+      { type: 'tags', tagIds: ['tag-1'] },
+      noCsv,
+    );
+    expect(result).toHaveLength(6);
+  });
+
+  it('resolveAudienceContacts drops opted-out CSV-resolved contacts', async () => {
+    const { db } = cappedPostgrest({});
+    const csv = withOptedOut(3, 1) as unknown as Contact[];
+    const result = await resolveAudienceContacts(
+      db,
+      { type: 'csv', csvContacts: [{ phone: '+1' }] },
+      async () => csv,
+    );
+    expect(result).toHaveLength(2);
+  });
+
+  it('countAudience excludes opted-out from "all" and tag counts', async () => {
+    const all = withOptedOut(10, 3);
+    const { db } = cappedPostgrest({
+      contacts: all,
+      contact_tags: tagRows(all, 'tag-1', 't'),
+    });
+    expect(await countAudience(db, { type: 'all' })).toBe(7);
+    expect(await countAudience(db, { type: 'tags', tagIds: ['tag-1'] })).toBe(7);
   });
 });

@@ -24,6 +24,7 @@ import { chunk } from '@/lib/supabase/paged-query';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
 import { sanitizePhoneForMeta, isValidE164 } from '@/lib/whatsapp/phone-utils';
+import { isOptedOut } from '@/lib/opt-out';
 
 /** Which recipients a resume pass picks up. */
 export type ResumeScope = 'pending' | 'failed' | 'all';
@@ -115,6 +116,7 @@ export interface ResumePlan {
 
 interface RecipientRow {
   id: string;
+  contact_id?: string;
   template_params: unknown;
   contact: { phone?: string | null } | { phone?: string | null }[] | null;
 }
@@ -171,7 +173,7 @@ export async function planBroadcastResume(
       error: recError,
     } = await db
       .from('broadcast_recipients')
-      .select('id, template_params, contact:contacts(phone)', { count: 'exact' })
+      .select('id, contact_id, template_params, contact:contacts(phone)', { count: 'exact' })
       .eq('broadcast_id', broadcastId)
       .in('status', statuses)
       // Oldest first, so repeated capped passes chew through the backlog
@@ -211,9 +213,51 @@ export async function planBroadcastResume(
       .in('id', ids);
   }
 
-  const slice = sendable.slice(0, RESUME_MAX_PER_REQUEST);
+  // Opt-out check at resume time: a contact may have replied STOP
+  // after this broadcast was created. Their pending/failed row must
+  // never send — stamp it failed (like the no-phone rows above) so
+  // it stops blocking the terminal status. Pre-migration-061 the
+  // column is absent and the lookup errors; proceed then, since no
+  // opt-out could have been recorded.
+  let optedOutIds = new Set<string>();
+  const sliceContactIds = sendable
+    .slice(0, RESUME_MAX_PER_REQUEST)
+    .map((row) => row.contact_id)
+    .filter((id): id is string => Boolean(id));
+  if (sliceContactIds.length > 0) {
+    try {
+      const { data: contactRows, error: contactErr } = await db
+        .from('contacts')
+        .select('id, opted_out')
+        .in('id', sliceContactIds);
+      if (!contactErr && contactRows) {
+        optedOutIds = new Set(
+          contactRows.filter((row) => isOptedOut(row)).map((row) => row.id)
+        );
+      }
+    } catch {
+      // Column absent / lookup unavailable — see comment above.
+    }
+  }
+  const optedOutRowIds = sendable
+    .filter((row) => row.contact_id && optedOutIds.has(row.contact_id))
+    .map((row) => row.id);
+  for (const ids of chunk(optedOutRowIds)) {
+    await db
+      .from('broadcast_recipients')
+      .update({
+        status: 'failed',
+        error_message: 'Contact opted out of broadcasts (STOP)',
+      })
+      .in('id', ids);
+  }
+  const stillSendable = sendable.filter(
+    (row) => !(row.contact_id && optedOutIds.has(row.contact_id))
+  );
+
+  const slice = stillSendable.slice(0, RESUME_MAX_PER_REQUEST);
   const unloaded = Math.max(0, (inScopeCount ?? scanned) - scanned);
-  const remaining = sendable.length - slice.length + unloaded;
+  const remaining = stillSendable.length - slice.length + unloaded;
 
   if (slice.length === 0 && remaining === 0) {
     throw new BroadcastError(

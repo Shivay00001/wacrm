@@ -5,6 +5,8 @@ import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
 import { buildSystemPrompt } from './defaults'
 import { buildHandoffSummary } from './handoff'
+import { detectHandoverTrigger } from './handover-triggers'
+import type { AiConfig, ChatMessage } from './types'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
 import {
@@ -96,6 +98,23 @@ export async function dispatchInboundToAiReply(
     const messages = await buildConversationContext(db, conversationId)
     if (messages.length === 0) return
 
+    // Deterministic human-handover pre-check: a customer plainly
+    // asking for a human (or escalating a complaint/refund, in
+    // English/Hindi/Hinglish) is handed off NOW — no typing
+    // indicator, no knowledge retrieval, no LLM call, no reply-slot
+    // claim. Same pause + route + note as the [[HANDOFF]] sentinel
+    // path below, via the shared helper.
+    const trigger = detectHandoverTrigger(latestUserMessage(messages))
+    if (trigger) {
+      await performHandoff(db, {
+        conversationId,
+        config,
+        messages,
+        replyCount: conv.ai_reply_count ?? 0,
+      })
+      return
+    }
+
     // Account-wide throttle on the shared BYO key. The per-conversation
     // cap bounds one thread; this bounds a burst across many threads (a
     // marketing blast landing 200 replies at once) so we never run the
@@ -157,30 +176,13 @@ export async function dispatchInboundToAiReply(
     })
 
     if (handoff || !text) {
-      // The model can't (or shouldn't) answer — stop auto-replying on
-      // this thread and hand it to a human. We (a) pause the bot here
-      // (sticky until re-enabled), (b) route the conversation to the
-      // configured handoff agent — null leaves it in the shared queue —
-      // and (c) leave a short internal note so whoever picks it up has
-      // context. Assigning fires the `on_conversation_assigned` trigger,
-      // which notifies the agent.
-      const summary = buildHandoffSummary({
+      // The model can't (or shouldn't) answer — hand it to a human.
+      await performHandoff(db, {
+        conversationId,
+        config,
         messages,
         replyCount: conv.ai_reply_count ?? 0,
       })
-      await db
-        .from('conversations')
-        .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
-        .eq('id', conversationId)
-      // Only set the assignee when a target is configured AND the thread
-      // isn't already owned — never stomp an existing human assignment.
-      if (config.handoffAgentId) {
-        await db
-          .from('conversations')
-          .update({ assigned_agent_id: config.handoffAgentId })
-          .eq('id', conversationId)
-          .is('assigned_agent_id', null)
-      }
       return
     }
 
@@ -223,6 +225,41 @@ export async function dispatchInboundToAiReply(
     })
   } catch (err) {
     console.error('[ai auto-reply] dispatch failed:', err)
+  }
+}
+
+/**
+ * Hand a conversation to a human: (a) pause the bot here (sticky
+ * until re-enabled), (b) leave a short internal note so whoever
+ * picks it up has context, and (c) route to the configured handoff
+ * agent — null leaves it in the shared queue. Assigning fires the
+ * `on_conversation_assigned` trigger, which notifies the agent.
+ * Shared by the deterministic pre-check and the [[HANDOFF]]
+ * sentinel path so both behave identically.
+ */
+async function performHandoff(
+  db: ReturnType<typeof supabaseAdmin>,
+  args: {
+    conversationId: string
+    config: AiConfig
+    messages: ChatMessage[]
+    replyCount: number
+  },
+): Promise<void> {
+  const { conversationId, config, messages, replyCount } = args
+  const summary = buildHandoffSummary({ messages, replyCount })
+  await db
+    .from('conversations')
+    .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
+    .eq('id', conversationId)
+  // Only set the assignee when a target is configured AND the thread
+  // isn't already owned — never stomp an existing human assignment.
+  if (config.handoffAgentId) {
+    await db
+      .from('conversations')
+      .update({ assigned_agent_id: config.handoffAgentId })
+      .eq('id', conversationId)
+      .is('assigned_agent_id', null)
   }
 }
 

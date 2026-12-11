@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { fetchAllInChunks, fetchAllPages } from '@/lib/supabase/paged-query';
+import { isOptedOut } from '@/lib/opt-out';
 import type { Contact } from '@/types';
 
 export type CustomFieldOperator = 'is' | 'is_not' | 'contains';
@@ -128,7 +129,11 @@ export async function resolveAudienceContacts(
   resolveCsv: (rows: CsvAudienceRow[]) => Promise<Contact[]>,
 ): Promise<Contact[]> {
   const excluded = await fetchExcludedIds(db, audience);
-  const keep = (contact: Contact) => !excluded.has(contact.id);
+  // Opt-out is mandatory and never bypassable: a contact who replied
+  // STOP is dropped from every audience type (all / tags /
+  // custom_field / csv), whatever the sender selected.
+  const keep = (contact: Contact) =>
+    !excluded.has(contact.id) && !isOptedOut(contact);
 
   if (audience.type === 'all') {
     return (await fetchAllContacts(db)).filter(keep);
@@ -142,7 +147,9 @@ export async function resolveAudienceContacts(
   if (!ids) return [];
   const wanted = [...ids].filter((id) => !excluded.has(id));
   if (wanted.length === 0) return [];
-  return fetchContactsByIds(db, wanted);
+  // keep() also drops opted-out contacts, whose flag is only known
+  // once the contact rows are loaded.
+  return (await fetchContactsByIds(db, wanted)).filter(keep);
 }
 
 export async function countAudience(
@@ -156,9 +163,20 @@ export async function countAudience(
   }
 
   if (audience.type === 'all') {
-    const { count, error } = await db
+    // Count only contacts who have not opted out. Pre-migration-061
+    // the column does not exist and this errors — fall back to the
+    // plain total rather than breaking the audience picker (the
+    // send-time filter in resolveAudienceContacts still applies
+    // once the column exists).
+    let { count, error } = await db
       .from('contacts')
-      .select('id', { count: 'exact', head: true });
+      .select('id', { count: 'exact', head: true })
+      .eq('opted_out', false);
+    if (error) {
+      ({ count, error } = await db
+        .from('contacts')
+        .select('id', { count: 'exact', head: true }));
+    }
     if (error) throw new Error(`Failed to count contacts: ${error.message}`);
     const total = count ?? 0;
     const excluded = await fetchExcludedIds(db, audience);
@@ -172,7 +190,26 @@ export async function countAudience(
   const ids = await fetchAudienceContactIds(db, audience);
   if (!ids) return null;
   const excluded = await fetchExcludedIds(db, audience);
+  const optedOut = await fetchOptedOutIds(db);
   let size = 0;
-  for (const id of ids) if (!excluded.has(id)) size++;
+  for (const id of ids) if (!excluded.has(id) && !optedOut.has(id)) size++;
   return size;
+}
+
+/** Ids of opted-out contacts (RLS-scoped). Empty set pre-migration,
+ *  when the column — and therefore any recorded opt-out — is absent. */
+async function fetchOptedOutIds(db: SupabaseClient): Promise<Set<string>> {
+  try {
+    const rows = await fetchAllPages<{ id: string }>((from, to) =>
+      db
+        .from('contacts')
+        .select('id')
+        .eq('opted_out', true)
+        .order('id')
+        .range(from, to),
+    );
+    return new Set(rows.map((row) => row.id));
+  } catch {
+    return new Set();
+  }
 }

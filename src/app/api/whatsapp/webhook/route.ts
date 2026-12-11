@@ -22,6 +22,7 @@ import { readCappedBody } from '@/lib/whatsapp/webhook-body'
 import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations/engine'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
+import { applyOptKeyword, detectOptKeyword } from '@/lib/opt-out'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import {
   applyBroadcastRecipientStatus,
@@ -808,6 +809,22 @@ async function processMessage(
   // trigger installed in migration 003).
   await flagBroadcastReplyIfAny(accountId, contactRecord.id)
 
+  // Broadcast opt-out / opt-in keywords (STOP / UNSUBSCRIBE /
+  // "band karo" → opt out; START / UNSTOP → opt back in). Recorded
+  // before any responder runs. An opt-out message is then treated
+  // as consumed: no flow, automation, or AI reply may answer a
+  // customer who just told us to stop messaging them. (The inbound
+  // itself is already stored above and still emits the
+  // message.received webhook below.) applyOptKeyword never throws —
+  // pre-migration-061 it logs and inbound handling continues.
+  const optKeyword = interactiveReplyId
+    ? null
+    : detectOptKeyword(contentText ?? message.text?.body ?? '')
+  if (optKeyword) {
+    await applyOptKeyword(supabaseAdmin(), contactRecord.id, optKeyword)
+  }
+  const optOutConsumed = optKeyword === 'opt_out'
+
   // ============================================================
   // Flow runner dispatch.
   //
@@ -827,7 +844,9 @@ async function processMessage(
   // no active flows take the runner's early-exit "no_match" path
   // basically for free (one indexed SELECT for the active run).
   // ============================================================
-  const flowResult = await dispatchInboundToFlows({
+  const flowResult = optOutConsumed
+    ? { consumed: true }
+    : await dispatchInboundToFlows({
     accountId,
     userId: configOwnerUserId,
     contactId: contactRecord.id,
@@ -912,7 +931,9 @@ async function processMessage(
   // logging zero steps. `runAutomationsForTrigger` owns its own try/catch
   // and never throws; the `.catch` is belt-and-braces so one trigger
   // type's failure can't skip the rest of the loop.
-  for (const triggerType of automationTriggers) {
+  // An opt-out message fires no automations at all — not even the
+  // relationship triggers — so nothing messages the customer back.
+  for (const triggerType of optOutConsumed ? [] : automationTriggers) {
     await runAutomationsForTrigger({
       accountId,
       triggerType,

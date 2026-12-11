@@ -28,6 +28,7 @@ import {
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
+import { isOptedOut } from '@/lib/opt-out';
 
 /** Thrown by createBroadcast on a caller-visible failure; route maps it. */
 export class BroadcastError extends Error {
@@ -75,6 +76,8 @@ export interface BroadcastPlan {
 
 export interface CreatedBroadcastPlan extends BroadcastPlan {
   duplicates: number;
+  /** Recipients dropped because the contact opted out (STOP). */
+  optedOut: number;
 }
 
 const MAX_RECIPIENTS = 1000;
@@ -190,6 +193,40 @@ export async function createBroadcast(
     );
   }
 
+  // Opt-out is mandatory and never bypassable — not even via the
+  // public API with an explicit recipient list. A contact who
+  // replied STOP is dropped here; if that empties the broadcast,
+  // fail loudly instead of persisting a zero-recipient campaign.
+  // Pre-migration-061 the column is absent: the query errors and we
+  // proceed (no opt-out could have been recorded yet).
+  let sendable = deduped;
+  let optedOut = 0;
+  try {
+    const { data: contactRows, error: contactErr } = await db
+      .from('contacts')
+      .select('id, opted_out')
+      .in(
+        'id',
+        deduped.map((r) => r.contactId)
+      );
+    if (!contactErr && contactRows) {
+      const optedOutIds = new Set(
+        contactRows.filter((row) => isOptedOut(row)).map((row) => row.id)
+      );
+      sendable = deduped.filter((r) => !optedOutIds.has(r.contactId));
+      optedOut = deduped.length - sendable.length;
+    }
+  } catch {
+    // Column absent / lookup unavailable — see comment above.
+  }
+  if (sendable.length === 0) {
+    throw new BroadcastError(
+      'all_opted_out',
+      'All recipients have opted out of broadcasts (STOP) — nothing was sent',
+      400
+    );
+  }
+
   // Persist the broadcast + its recipients. The count columns
   // (sent/delivered/read/replied/failed) are owned by the DB aggregate
   // trigger (migrations 003/005) and derived purely from
@@ -213,11 +250,11 @@ export async function createBroadcast(
       p_name: name || `API broadcast (${templateName})`,
       p_template_name: templateName,
       p_template_language: resolvedTemplate.language,
-      p_total_recipients: deduped.length,
-      p_contact_ids: deduped.map((r) => r.contactId),
+      p_total_recipients: sendable.length,
+      p_contact_ids: sendable.map((r) => r.contactId),
       // Frozen per-recipient params (migration 038) — without them a
       // resume of this broadcast has no way to reconstruct {{1}}.
-      p_template_params: deduped.map((r) => r.params),
+      p_template_params: sendable.map((r) => r.params),
     }
   );
   if (createErr || !createdRows || createdRows.length === 0) {
@@ -229,7 +266,7 @@ export async function createBroadcast(
 
   // Pair each inserted recipient row back to its phone/params by
   // contact_id — unambiguous now that duplicates are collapsed.
-  const byContact = new Map(deduped.map((r) => [r.contactId, r]));
+  const byContact = new Map(sendable.map((r) => [r.contactId, r]));
   const planned: PlannedRecipient[] = createdRows.map(
     (row: { recipient_id: string; contact_id: string }) => {
       const r = byContact.get(row.contact_id)!;
@@ -247,6 +284,7 @@ export async function createBroadcast(
     planned,
     rejected,
     duplicates: resolved.length - deduped.length,
+    optedOut,
   };
 }
 

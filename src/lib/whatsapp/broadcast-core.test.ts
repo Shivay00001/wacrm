@@ -12,7 +12,17 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: () => 'plain-access-token',
 }));
 vi.mock('@/lib/api/v1/contacts', () => ({
-  findOrCreateContact: vi.fn(async () => ({ id: 'c1' })),
+  findOrCreateContact: vi.fn(
+    async (
+      _db: unknown,
+      _accountId: unknown,
+      _userId: unknown,
+      input: { phone: string },
+    ) => {
+      const digits = input.phone.replace(/\D/g, '');
+      return { id: digits.endsWith('4155550123') ? 'c1' : `c-${digits}` };
+    },
+  ),
 }));
 
 // These assertions all fire in the pure validation prologue, before
@@ -51,7 +61,10 @@ describe('createBroadcast validation', () => {
 // Build a Supabase-shaped mock that gets createBroadcast past its config +
 // template lookups and into persistence. `rpcResult` is what the atomic
 // create_broadcast_with_recipients RPC returns.
-function makeDb(rpcResult: { data: unknown; error: unknown }) {
+function makeDb(
+  rpcResult: { data: unknown; error: unknown },
+  optedOutIds: string[] = [],
+) {
   const calls = {
     rpc: [] as { name: string; args: unknown }[],
     // Incremented if the OLD non-atomic path (a direct broadcasts /
@@ -80,6 +93,20 @@ function makeDb(rpcResult: { data: unknown; error: unknown }) {
           maybeSingle: () => Promise.resolve({ data: null, error: null }),
         };
         return chain;
+      }
+      if (table === 'contacts') {
+        return {
+          select: () => ({
+            in: (_col: string, ids: string[]) =>
+              Promise.resolve({
+                data: ids.map((id) => ({
+                  id,
+                  opted_out: optedOutIds.includes(id),
+                })),
+                error: null,
+              }),
+          }),
+        };
       }
       if (table === 'broadcasts' || table === 'broadcast_recipients') {
         calls.usedDirectInsert++;
@@ -291,5 +318,36 @@ describe('finalizeBroadcastStatus', () => {
       'b-1',
     );
     expect(writes.update?.status).toBe('sent');
+  });
+});
+
+describe('createBroadcast opt-out exclusion (STOP)', () => {
+  it('drops an opted-out recipient and reports optedOut', async () => {
+    const { db, calls } = makeDb(
+      {
+        data: [{ broadcast_id: 'b-1', recipient_id: 'r-1', contact_id: 'c1' }],
+        error: null,
+      },
+      ['c-442071234567'],
+    );
+    const plan = await createBroadcast(db, 'acc', 'user', {
+      templateName: 'promo',
+      recipients: [{ to: '+14155550123' }, { to: '+442071234567' }],
+    });
+    expect(plan.optedOut).toBe(1);
+    expect(plan.planned).toHaveLength(1);
+    const rpcArgs = calls.rpc[0].args as { p_contact_ids: string[] };
+    expect(rpcArgs.p_contact_ids).toEqual(['c1']);
+  });
+
+  it('fails when every recipient has opted out — nothing persisted', async () => {
+    const { db, calls } = makeDb({ data: [], error: null }, ['c1']);
+    await expect(
+      createBroadcast(db, 'acc', 'user', {
+        templateName: 'promo',
+        recipients: [{ to: '+14155550123' }],
+      }),
+    ).rejects.toMatchObject({ code: 'all_opted_out', status: 400 });
+    expect(calls.rpc).toHaveLength(0);
   });
 });

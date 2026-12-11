@@ -348,3 +348,34 @@ describe('dispatchInboundToAiReply — handoff', () => {
     expect(assign?.isNull).toEqual(['assigned_agent_id'])
   })
 })
+
+describe('dispatchInboundToAiReply — deterministic handover pre-check', () => {
+  it('hands off without any LLM call when the customer asks for a human (Hinglish)', async () => {
+    h.loadAiConfig.mockResolvedValue(aiConfig({ handoffAgentId: 'agent-7' }))
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'agent se baat karo, refund chahiye' },
+    ])
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.retrieveKnowledge).not.toHaveBeenCalled()
+    expect(h.sendTypingIndicator).not.toHaveBeenCalled()
+    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.state.rpcCalls).toHaveLength(0)
+    expect(h.state.updatePayload).toMatchObject({
+      ai_autoreply_disabled: true,
+      assigned_agent_id: 'agent-7',
+    })
+    expect(h.state.updatePayload?.ai_handoff_summary).toContain(
+      'AI agent handed off',
+    )
+  })
+
+  it('does not hand off on an ordinary refund-policy question', async () => {
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'refund policy kya hai?' },
+    ])
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+})
